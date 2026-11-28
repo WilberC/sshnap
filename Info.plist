@@ -8,6 +8,8 @@
 	<string>SSHNap</string>
 	<key>CFBundleDisplayName</key>
 	<string>SSHNap</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleExecutable</key>
 	<string>SSHNap</string>
 	<key>CFBundlePackageType</key>
