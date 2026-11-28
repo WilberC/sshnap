@@ -86,3 +86,14 @@ Feature list:
 - L1 evidence: this Mac: macOS 27.2.1, Swift 6.4.2; Remote Login currently
   off (port 22 closed); LidNap exists at ~/Projects/Personal/lidnap as the
   requested mold (Swift menu bar app, no daemon, admin dialogs per action).
+- L2 (user, verbatim): "genial, no olvides de un start at login option"
+  (see S7/T4 above).
+- L3 evidence: worker mwwc7fts timed out on a codesign/bash stall AFTER
+  committing its delivery (bddb78e: sources, build, tests, install, all
+  green on re-run); S7 was completed inline (SMAppService.mainApp checkbox,
+  state always read from the system) and re-built green.
+- L4 (user, verbatim): "lo probe y esta genial, commit y push a main de
+  todo" — the owner ran the live cycle: app launched, toggle and
+  interactions work as expected. App verified running (2 matching
+  processes); SSH currently OFF (port 22 closed) — state read live by the
+  app on its next menu open.
