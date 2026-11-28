@@ -111,3 +111,51 @@ func portIsAcceptingConnections(_ port: Int, host: String = "127.0.0.1",
     guard getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &socketError, &size) == 0 else { return false }
     return socketError == 0
 }
+
+/// The menu status line: when SSH is on it also names this Mac's local IPv4,
+/// so the `ssh user@<ip>` target is right there. Off never shows an address.
+func statusLine(for state: SSHState, localIP: String?) -> String {
+    guard case .on(let port) = state, let localIP else { return state.text }
+    let portText = port.map { "port \($0)" } ?? "port unknown"
+    return "ON — \(localIP), \(portText)"
+}
+
+/// Picks the address other machines on the LAN would use: en0 first, then any
+/// other en* interface, then anything else; loopback and self-assigned
+/// link-local (169.254.x.x) addresses never qualify.
+func preferredLocalIPv4(_ candidates: [(interface: String, address: String)]) -> String? {
+    let usable = candidates.filter {
+        $0.interface != "lo0"
+            && !$0.address.hasPrefix("127.")
+            && !$0.address.hasPrefix("169.254.")
+    }
+    func rank(_ name: String) -> Int {
+        if name == "en0" { return 0 }
+        if name.hasPrefix("en") { return 1 }
+        return 2
+    }
+    return usable.enumerated()
+        .min { (rank($0.element.interface), $0.offset) < (rank($1.element.interface), $1.offset) }?
+        .element.address
+}
+
+/// The IPv4 addresses of the interfaces that are up, via getifaddrs.
+func localIPv4Candidates() -> [(interface: String, address: String)] {
+    var result: [(interface: String, address: String)] = []
+    var head: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&head) == 0, let first = head else { return result }
+    defer { freeifaddrs(head) }
+    var cursor: UnsafeMutablePointer<ifaddrs>? = first
+    while let entry = cursor {
+        defer { cursor = entry.pointee.ifa_next }
+        let flags = Int32(entry.pointee.ifa_flags)
+        guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0,
+              let addr = entry.pointee.ifa_addr,
+              addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count),
+                          nil, 0, NI_NUMERICHOST) == 0 else { continue }
+        result.append((String(cString: entry.pointee.ifa_name), String(cString: host)))
+    }
+    return result
+}

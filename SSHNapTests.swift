@@ -138,6 +138,93 @@ check(SSHState.on(port: 22953).text == "ON — port 22953", "custom port status 
 check(SSHState.on(port: nil).text == "ON — port unknown", "unknown port status text")
 check(SSHState.on(port: 22) != .off, "on and off states differ")
 
+// MARK: - S9: parameterised sshd drop-in for the Touch ID helper
+
+let template = SSHDConfig.printfTemplate
+let templated = Process()
+templated.executableURL = URL(fileURLWithPath: "/usr/bin/printf")
+templated.arguments = [template, "24077"]
+let templatePipe = Pipe()
+templated.standardOutput = templatePipe
+try? templated.run()
+templated.waitUntilExit()
+let templateOut = String(data: templatePipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+check(templateOut == SSHDConfig.render(port: 24077), "printf template with a port renders the same drop-in")
+check(template.components(separatedBy: "%s").count == 2, "template has exactly one %s slot")
+
+check(sudoersRule(user: "wilber", helper: "/Library/PrivilegedHelperTools/com.wilberc.sshnap.ctl")
+      == "wilber ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/com.wilberc.sshnap.ctl\n",
+      "sudoers rule allows only the helper, as root, for this user")
+check(sudoersRule(user: "bad user", helper: "/x") == nil, "a user name with spaces is refused")
+check(sudoersRule(user: "a,ALL", helper: "/x") == nil, "a user name with sudoers syntax is refused")
+check(sudoersRule(user: "", helper: "/x") == nil, "an empty user name is refused")
+for bad in ["wilber!", "wilber ALL=(ALL) NOPASSWD: ALL", "-wilber", "w~", "wil\nber"] {
+    check(sudoersRule(user: bad, helper: "/x") == nil, "user name \(bad.debugDescription) is refused")
+}
+
+let script = helperScript(enable: "echo E", disable: "echo D", portDefault: "echo P22", portCustom: "echo \"P$port\"")
+let scriptURL = scratch.appendingPathComponent("helper.sh")
+try? script.write(to: scriptURL, atomically: true, encoding: .utf8)
+func runHelper(_ args: [String]) -> (Int32, String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = [scriptURL.path] + args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = Pipe()
+    try? p.run()
+    p.waitUntilExit()
+    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    return (p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
+}
+check(runHelper(["enable"]) == (0, "E"), "helper enable runs the enable command")
+check(runHelper(["disable"]) == (0, "D"), "helper disable runs the disable command")
+check(runHelper(["port", "22"]) == (0, "P22"), "helper port 22 restores the default")
+check(runHelper(["port", "22953"]) == (0, "P22953"), "helper port N applies the custom port")
+for bad in ["", "0", "022", "65536", "99999999999", "22;id", "$(id)", "-1", "2 2",
+            " 22", "22 ", "+22", "22\n", "000022", "65535\n"] {
+    check(runHelper(["port", bad]).0 == 64, "helper refuses port \"\(bad)\"")
+}
+check(runHelper(["port", "1"]) == (0, "P1"), "helper accepts the lowest port")
+check(runHelper(["port", "65535"]) == (0, "P65535"), "helper accepts the highest port")
+check(runHelper(["rm"]).0 == 64, "helper refuses unknown verbs")
+check(runHelper([]).0 == 64, "helper refuses no verb")
+
+check(!requiresTouchID(verb: "disable"), "disabling SSH needs no fingerprint")
+check(requiresTouchID(verb: "enable"), "enabling SSH needs the fingerprint")
+check(requiresTouchID(verb: "port"), "changing the port needs the fingerprint")
+check(requiresTouchID(verb: "anything-else"), "unknown actions default to the fingerprint")
+for variant in ["DISABLE", "Disable", " disable", "disable ", "disable\n", "disablex",
+                "disabled", "xdisable", "disable;enable", "", "port 22"] {
+    check(requiresTouchID(verb: variant), "verb \(variant.debugDescription) must not skip Touch ID")
+}
+
+// MARK: - S8: local IP next to ON
+
+check(statusLine(for: .on(port: 22), localIP: "192.168.1.140") == "ON — 192.168.1.140, port 22",
+      "on status shows the local IP and the port")
+check(statusLine(for: .on(port: 22953), localIP: "10.0.0.5") == "ON — 10.0.0.5, port 22953",
+      "on status shows the local IP with a custom port")
+check(statusLine(for: .on(port: 22), localIP: nil) == "ON — port 22",
+      "on status without a network keeps the plain port text")
+check(statusLine(for: .on(port: nil), localIP: "192.168.1.140") == "ON — 192.168.1.140, port unknown",
+      "on status with an unknown port still shows the IP")
+check(statusLine(for: .off, localIP: "192.168.1.140") == "OFF", "off status never shows the IP")
+
+check(preferredLocalIPv4([("lo0", "127.0.0.1"), ("en0", "192.168.1.140")]) == "192.168.1.140",
+      "loopback is never the local IP")
+check(preferredLocalIPv4([("utun3", "100.64.0.2"), ("en1", "10.0.0.7"), ("en0", "192.168.1.140")]) == "192.168.1.140",
+      "en0 wins over other interfaces")
+check(preferredLocalIPv4([("utun3", "100.64.0.2"), ("en5", "10.0.0.7")]) == "10.0.0.7",
+      "an en* interface wins over a VPN tunnel")
+check(preferredLocalIPv4([("en0", "169.254.10.3"), ("en1", "10.0.0.7")]) == "10.0.0.7",
+      "self-assigned link-local addresses are skipped")
+check(preferredLocalIPv4([("en5", "10.0.0.9"), ("en7", "10.0.0.7")]) == "10.0.0.9",
+      "equal-rank interfaces keep discovery order")
+check(preferredLocalIPv4([("en1", "127.0.0.2")]) == nil, "any 127.x address is loopback")
+check(preferredLocalIPv4([("lo0", "127.0.0.1")]) == nil, "no network yields no IP")
+check(preferredLocalIPv4([]) == nil, "no interfaces yields no IP")
+
 // MARK: - S5: live state derived from observations
 
 check(deriveState(configuredPort: 22, sshdPorts: [], accepting: [], serviceLoaded: false) == .off,

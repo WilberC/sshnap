@@ -38,12 +38,22 @@ enum SSHDConfig {
     static let path = "/etc/ssh/sshd_config.d/050-sshnap-port.conf"
 
     static func render(port: Int) -> String {
+        render(portText: "\(port)")
+    }
+
+    private static func render(portText: String) -> String {
         """
         # Managed by SSHNap: custom SSH port.
         # Delete this file (or use SSHNap > Port… > Default (22)) to restore 22.
-        Port \(port)
+        Port \(portText)
         """
         + "\n"
+    }
+
+    /// The drop-in as a printf format with one `%s` for the port, used by the
+    /// Touch ID helper, which receives the (validated) port as an argument.
+    static var printfTemplate: String {
+        printfFormat(render(portText: "\u{0}")).replacingOccurrences(of: "\u{0}", with: "%s")
     }
 
     /// The same text as a POSIX `printf` format string, so the privileged

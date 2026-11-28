@@ -1,10 +1,12 @@
 import Cocoa
+import LocalAuthentication
 import ServiceManagement
 
-/// Remote Login is the system ssHD. Enabling and disabling it goes through
-/// `systemsetup`, which flips the persistent launchd service (it survives a
+/// Remote Login is the system sshd. Enabling and disabling it goes through
+/// `systemsetup` plus `launchctl enable/disable`, which flip the persistent launchd service (it survives a
 /// reboot); every privileged step asks macOS for the administrator password
-/// with `do shell script … with administrator privileges`, so nothing is stored.
+/// with `do shell script … with administrator privileges` (or Touch ID through
+/// the optional helper, see TouchIDHelper.swift), so nothing is stored.
 ///
 /// On macOS the socket that accepts SSH connections belongs to launchd
 /// (`/System/Library/LaunchDaemons/ssh.plist`, `SockServiceName ssh`), not to
@@ -56,6 +58,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.action = #selector(toggleLoginItem)
         loginItem.target = self
         menu.addItem(loginItem)
+
+        // S9: Touch ID instead of the admin password, through a root-owned
+        // helper limited to this app's own commands (see TouchIDHelper.swift).
+        touchIDItem.title = "Use Touch ID"
+        touchIDItem.action = #selector(toggleTouchID)
+        touchIDItem.target = self
+        menu.addItem(touchIDItem)
 
         menu.addItem(.separator())
 
@@ -123,8 +132,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshUI(state: SSHState? = nil) {
         let current = state ?? readState()
         statusItem.button?.image = statusImage(on: current.isOn)
-        statusItem.button?.toolTip = "SSHNap: \(current.text)"
-        statusLineItem.title = current.text
+        let line = statusLine(for: current, localIP: preferredLocalIPv4(localIPv4Candidates()))
+        statusItem.button?.toolTip = "SSHNap: \(line)"
+        statusLineItem.title = line
         toggleItem.title = current.isOn ? "Disable SSH" : "Enable SSH"
         toggleItem.state = current.isOn ? .on : .off
 
@@ -133,6 +143,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = item.tag == activePort ? .on : .off
         }
         syncLoginItemState()
+        touchIDItem.state = helperInstalled ? .on : .off
+        touchIDItem.title = helperInstalled && !helperCurrent ? "Use Touch ID (update needed)" : "Use Touch ID"
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -222,6 +234,114 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
+    // MARK: - Touch ID (S9)
+
+    private let touchIDItem = NSMenuItem()
+
+    private var helperInstalled: Bool {
+        FileManager.default.fileExists(atPath: TouchIDHelper.path)
+            && FileManager.default.fileExists(atPath: TouchIDHelper.sudoersPath)
+    }
+
+    /// The helper on disk must be exactly what this build would install, so an
+    /// older helper never runs commands this version no longer uses.
+    private var helperCurrent: Bool {
+        (try? String(contentsOfFile: TouchIDHelper.path, encoding: .utf8)) == expectedHelperScript
+    }
+
+    private var expectedHelperScript: String {
+        helperScript(enable: enableCommand, disable: disableCommand,
+                     portDefault: portCommand(for: PortSuggestion.defaultPort),
+                     portCustom: portTemplateCommand)
+    }
+
+    /// Asks for Touch ID (or the account password when no finger is
+    /// available). Returns nil on success, or the failure to show.
+    private func authenticate(reason: String) -> (status: Int32, output: String)? {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            return (-1, error?.localizedDescription ?? "Touch ID is not available.")
+        }
+        let done = DispatchSemaphore(value: 0)
+        var failure: Error?
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, err in
+            if !ok { failure = err ?? LAError(.authenticationFailed) }
+            done.signal()
+        }
+        // Keep the main run loop turning while the system prompt is up.
+        while done.wait(timeout: .now()) == .timedOut {
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+        }
+        guard let failure else { return nil }
+        if let la = failure as? LAError, [.userCancel, .appCancel, .systemCancel].contains(la.code) {
+            return (-128, "User canceled.")
+        }
+        return (-1, failure.localizedDescription)
+    }
+
+    /// Runs one privileged action: through the Touch ID helper when it is
+    /// installed and current, otherwise through the admin password dialog.
+    private func runAction(_ verb: String, port: Int? = nil, fallback: String,
+                           reason: String) -> (status: Int32, output: String) {
+        guard helperInstalled, helperCurrent else { return runPrivileged(fallback) }
+        // Turning SSH off only closes access, so it needs no fingerprint;
+        // anything that opens or moves the listener still does (L8).
+        if requiresTouchID(verb: verb), let failure = authenticate(reason: reason) { return failure }
+        var arguments = ["-n", TouchIDHelper.path, verb]
+        if let port { arguments.append("\(port)") }
+        return runProcess("/usr/bin/sudo", arguments)
+    }
+
+    @objc private func toggleTouchID() {
+        let installing = !(helperInstalled && helperCurrent)
+        let outcome: (status: Int32, output: String)
+        if installing {
+            guard let rule = sudoersRule(user: NSUserName(), helper: TouchIDHelper.path) else {
+                showAlert(title: "Could Not Set Up Touch ID",
+                          message: "The account name “\(NSUserName())” cannot be used in a sudoers rule.")
+                return
+            }
+            outcome = runPrivileged(installHelperCommand(helper: expectedHelperScript, rule: rule))
+        } else {
+            outcome = runPrivileged(removeHelperCommand)
+        }
+        logEvent("touch id \(installing ? "install" : "remove") exit \(outcome.status): "
+                 + outcome.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        refreshUI()
+        if isCancellation(outcome.output) { return }
+        if outcome.status != 0 {
+            showAlert(title: installing ? "Could Not Set Up Touch ID" : "Could Not Remove Touch ID",
+                      message: failureMessage(outcome))
+        }
+    }
+
+    /// Writes both files as root from text embedded in this command, so root
+    /// never reads a file the user (or anything running as the user) can
+    /// swap while the password dialog is up. Each file is written under a
+    /// temporary name in its root-owned directory, locked down, checked, and
+    /// only then moved into place; a rule visudo rejects never takes effect.
+    func installHelperCommand(helper: String, rule: String) -> String {
+        let helperData = singleQuoted(SSHDConfig.printfFormat(helper))
+        let ruleData = singleQuoted(SSHDConfig.printfFormat(rule))
+        let helperTmp = TouchIDHelper.path + ".new"
+        let ruleTmp = TouchIDHelper.sudoersPath + ".new"
+        return "/bin/mkdir -p /Library/PrivilegedHelperTools; "
+            + "/bin/rm -f \(helperTmp) \(ruleTmp); "
+            + "(umask 077; /usr/bin/printf \(helperData) > \(helperTmp)) || exit 1; "
+            + "/usr/sbin/chown root:wheel \(helperTmp) && /bin/chmod 755 \(helperTmp) || exit 1; "
+            + "(umask 077; /usr/bin/printf \(ruleData) > \(ruleTmp)) || exit 1; "
+            + "/usr/sbin/chown root:wheel \(ruleTmp) && /bin/chmod 440 \(ruleTmp) || exit 1; "
+            + "/usr/sbin/visudo -cf \(ruleTmp) >/dev/null "
+            + "|| { /bin/rm -f \(helperTmp) \(ruleTmp); exit 1; }; "
+            + "/bin/mv -f \(helperTmp) \(TouchIDHelper.path) && "
+            + "/bin/mv -f \(ruleTmp) \(TouchIDHelper.sudoersPath)"
+    }
+
+    private var removeHelperCommand: String {
+        "/bin/rm -f \(TouchIDHelper.sudoersPath) \(TouchIDHelper.path)"
+    }
+
     /// Runs a shell command as root after macOS itself collects the password.
     private func runPrivileged(_ command: String) -> (status: Int32, output: String) {
         let script = "do shell script \"\(appleScriptLiteral(command))\" with administrator privileges"
@@ -248,6 +368,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             + "fi; fi"
     }
 
+    /// The Touch ID helper this build installs, for auditing and tests.
+    func helperAudit() -> String { expectedHelperScript }
+
     /// The exact shell commands that will run with administrator rights, for
     /// auditing and for the syntax check in `tests/run.sh`.
     func scriptAudit() -> String {
@@ -256,16 +379,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ("disable", disableCommand),
             ("port-default", portCommand(for: PortSuggestion.defaultPort)),
             ("port-custom", portCommand(for: PortSuggestion.suggestions[0])),
+            ("touchid-install", installHelperCommand(helper: expectedHelperScript,
+                                                     rule: sudoersRule(user: "audit", helper: TouchIDHelper.path) ?? "")),
+            ("touchid-remove", removeHelperCommand),
         ]
         return scripts.map { "\($0.0): \($0.1)" }.joined(separator: "\n")
     }
 
+    /// `systemsetup` lives in /usr/sbin. On recent macOS it can refuse without
+    /// Full Disk Access (sometimes still exiting 0), so launchctl's persistent
+    /// enable/disable flag (the same one systemsetup flips) is always set too.
     private var enableCommand: String {
-        "/usr/bin/systemsetup -setremotelogin on || exit $?; " + reloadListenerCommand
+        "/usr/sbin/systemsetup -setremotelogin on >/dev/null 2>&1; "
+            + "/bin/launchctl enable system/\(serviceLabel) || exit $?; "
+            + "if ! /bin/launchctl print system/\(serviceLabel) >/dev/null 2>&1; then "
+            + "if [ -f \(overridePath) ]; "
+            + "then /bin/launchctl bootstrap system \(overridePath) >/dev/null 2>&1; "
+            + "else /bin/launchctl bootstrap system \(systemPlistPath) >/dev/null 2>&1; "
+            + "fi; fi; "
+            + reloadListenerCommand
     }
 
     private var disableCommand: String {
-        "/usr/bin/systemsetup -setremotelogin off; rc=$?; "
+        "/usr/sbin/systemsetup -f -setremotelogin off >/dev/null 2>&1; "
+            + "/bin/launchctl disable system/\(serviceLabel); rc=$?; "
             + "/bin/launchctl bootout system/\(serviceLabel) >/dev/null 2>&1; exit $rc"
     }
 
@@ -274,8 +411,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return "/bin/rm -f \(configPath) \(overridePath); " + reloadListenerCommand
         }
         let format = singleQuoted(SSHDConfig.printfFormat(SSHDConfig.render(port: port)))
-        return "/bin/mkdir -p /etc/ssh/sshd_config.d; "
-            + "/usr/bin/printf \(format) > \(configPath); "
+        return customPortCommand(writeConfig: "/usr/bin/printf \(format) > \(configPath); ",
+                                 port: "\(port)")
+    }
+
+    /// The custom-port command for the helper: the port comes from the
+    /// helper's validated `$port` variable instead of being baked in.
+    private var portTemplateCommand: String {
+        let format = singleQuoted(SSHDConfig.printfTemplate)
+        return customPortCommand(writeConfig: "/usr/bin/printf \(format) \"$port\" > \(configPath); ",
+                                 port: "\"$port\"")
+    }
+
+    private func customPortCommand(writeConfig: String, port: String) -> String {
+        "/bin/mkdir -p /etc/ssh/sshd_config.d; "
+            + writeConfig
             + "/bin/chmod 644 \(configPath); "
             + "/bin/cp \(systemPlistPath) \(overridePath); "
             + "/usr/bin/plutil -replace Sockets.Listeners.SockServiceName -integer \(port) \(overridePath); "
@@ -298,7 +448,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleRemoteLogin() {
         let before = pollState(expecting: nil)
         let enable = !before.isOn
-        let outcome = runPrivileged(enable ? enableCommand : disableCommand)
+        let outcome = runAction(enable ? "enable" : "disable",
+                                fallback: enable ? enableCommand : disableCommand,
+                                reason: enable ? "turn on SSH (Remote Login)" : "turn off SSH (Remote Login)")
         logEvent("\(enable ? "enable" : "disable") exit \(outcome.status): "
                  + outcome.output.trimmingCharacters(in: .whitespacesAndNewlines))
         let after = pollState(expecting: enable)
@@ -345,7 +497,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let wasOn = pollState(expecting: nil).isOn
-        let outcome = runPrivileged(portCommand(for: port))
+        let outcome = runAction("port", port: port, fallback: portCommand(for: port),
+                                reason: "change the SSH port to \(port)")
         logEvent("port \(port) exit \(outcome.status): "
                  + outcome.output.trimmingCharacters(in: .whitespacesAndNewlines))
         let after = pollState(expecting: wasOn ? true : nil)
@@ -393,6 +546,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 // Auditing aid: print the exact commands that will ask for the admin password
 // and exit, so nobody has to guess what runs as root.
+if CommandLine.arguments.contains("--print-helper") {
+    print(AppDelegate().helperAudit(), terminator: "")
+    exit(0)
+}
 if CommandLine.arguments.contains("--print-scripts") {
     print(AppDelegate().scriptAudit())
     exit(0)

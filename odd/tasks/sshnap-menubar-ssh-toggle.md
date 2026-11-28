@@ -42,7 +42,8 @@ Feature list:
 - S2: a menu item (or footer line) states that SSH login uses the Mac
   account password; no separate password is set, created or stored.
 - S3: admin password is requested by macOS itself, per privileged action;
-  the app stores nothing sensitive.
+  the app stores nothing sensitive. Superseded when S9 is turned on: Touch ID
+  replaces the password dialog (see L6).
 - S4: port menu: "Default 22" plus a suggested pool of uncommon ports, plus
   a custom-entry item. The chosen port is applied to the system sshd
   configuration the supported way for this macOS version (verified against
@@ -56,6 +57,18 @@ Feature list:
   included. No LaunchAgent, no daemon, matching LidNap's zero-daemon stance
   (its fail-safe pattern exists because its feature must be revoked; here
   doing nothing is always the safe state).
+
+- S8 (L6): when SSH is on, the status line also shows this Mac's local IPv4
+  ("ON — 192.168.1.140, port 22"); en0 first, loopback and 169.254.x.x
+  never; without a network it stays "ON — port 22". OFF never shows an IP.
+- S9 (L6, user choice "Touch ID para todo"): menu checkbox "Use Touch ID".
+  Turning it on (one admin password dialog) installs a root-owned helper
+  /Library/PrivilegedHelperTools/com.wilberc.sshnap.ctl with verbs
+  enable|disable|port N (port re-validated 1-65535 in the helper) and
+  /etc/sudoers.d/sshnap allowing only that helper (visudo-checked). Enable and port actions then ask for Touch ID (LocalAuthentication)
+  and runs the helper via sudo -n; disable skips Touch ID (L8). A helper that differs from this build is
+  ignored (password dialog fallback, "update needed"). Unchecking removes
+  both files.
 
 ## Tasks
 
@@ -97,3 +110,28 @@ Feature list:
   interactions work as expected. App verified running (2 matching
   processes); SSH currently OFF (port 22 closed) — state read live by the
   app on its next menu open.
+- L5 (user, verbatim): "Crea un icono bueno como el simbolo de ssh de toda la
+  vida que sea facil de identificar y estilo osx y aprovechemos para ponerle
+  uno al de lidnap tambien para que quede mejor. [...] me aparece este error
+  y pues cuando se prende el sshnap tambien debe aparecer el icono relleno"
+  — fixed /usr/bin/systemsetup -> /usr/sbin (exit 127) + launchctl
+  enable/disable; app icon ">_"; verified by gentle-ai-verify.
+- L6 (user, verbatim): "ya probe el prendido y apagado y esta bien, pero
+  cuando se prende a parte de decir ON que diga tambien el IP local para que
+  sea mas sencillo. Que pasa si esta prendido y se cierra? Sigue prendido? Y
+  es obligatorio poner el password para apagarlo? Para comodidad se puede
+  validar con la huella digital de la mac?" — choice: "Touch ID para todo
+  (recomendado)". -> S8, S9.
+- L7 evidence: gentle-ai-verify (mx0xj1j8-2-kdc8): S8 met; S9 blocker —
+  root install read helper/sudoers from a user-owned staging dir during the
+  password dialog (swap => persistent NOPASSWD root). Fixed: payloads are
+  embedded in the root command, written to root-owned .new files, chowned,
+  visudo-checked, then moved; tests/run.sh pins no staging path and checks
+  the installed bytes/modes rootless. Residual (accepted by design, moderate):
+  any process running as the user can call the helper via sudo -n without
+  Touch ID; impact limited to SSH on/off/port.
+- L8 (user, verbatim): "porque necesitamos poner la huella para desactivar o
+  apagar?" — choice: "Apagar sin huella, encender con huella (recomendado)".
+  With the helper installed, Disable SSH runs without Touch ID; enable and
+  port still require it. Without the helper, macOS still asks the admin
+  password for every action (root is needed).
