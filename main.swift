@@ -1,4 +1,5 @@
 import Cocoa
+import ServiceManagement
 
 /// Remote Login is the system ssHD. Enabling and disabling it goes through
 /// `systemsetup`, which flips the persistent launchd service (it survives a
@@ -46,6 +47,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         portItem.title = "Port…"
         portItem.submenu = buildPortMenu()
         menu.addItem(portItem)
+
+        // S7: the app schedules itself at session start. SMAppService's own
+        // registration is the whole mechanism — no helper, no daemon, no
+        // admin dialog. The checkmark is read back from the system, never
+        // cached.
+        loginItem.title = "Start at Login"
+        loginItem.action = #selector(toggleLoginItem)
+        loginItem.target = self
+        menu.addItem(loginItem)
 
         menu.addItem(.separator())
 
@@ -122,10 +132,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for item in portItem.submenu?.items ?? [] where item.action == #selector(selectPort(_:)) {
             item.state = item.tag == activePort ? .on : .off
         }
+        syncLoginItemState()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         refreshUI()
+    }
+
+    // MARK: - Start at Login (S7)
+
+    private let loginItem = NSMenuItem()
+
+    /// Toggles the app's own login-item registration. The checkmark always
+    /// reflects what the system says right now, never a cached flag — a
+    /// stale checkbox would promise a boot behavior that is not there.
+    @objc private func toggleLoginItem() {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            // Registration failures surface in the status line, not a
+            // checkbox that lies.
+            statusLineItem.title = "Start at Login: \(error.localizedDescription)"
+        }
+        refreshUI()
+    }
+
+    private func syncLoginItemState() {
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     // MARK: - Live state
